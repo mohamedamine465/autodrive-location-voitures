@@ -1,0 +1,97 @@
+name: AutoDrive CI & Security
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  backend-ci:
+    name: Backend (Prisma & Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Validate Prisma schema & generate client
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/autodrive?schema=public
+        run: |
+          npx prisma validate
+          npx prisma generate
+
+      - name: Run unit tests (RG-01 to RG-07)
+        run: |
+          if [ -d tests ] && [ -n "$(ls -A tests/*.test.js 2>/dev/null)" ]; then
+            node --test
+          else
+            echo "Aucun test unitaire encore présent sur cette branche (sera exécuté automatiquement dès le Sprint 3)."
+          fi
+
+  frontend-ci:
+    name: Frontend (Vue 3 Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build production bundle
+        run: npm run build
+
+  security-trivy:
+    name: Security Scan (Trivy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy filesystem scan (vuln, secret, misconfig)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret,misconfig'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          format: 'table'
+          exit-code: '0'
