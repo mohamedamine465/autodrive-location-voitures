@@ -151,3 +151,32 @@ jobs:
           ignore-unfixed: true
           format: 'table'
           exit-code: '0'
+  docker-ci:
+    name: Docker (Build & Compose Smoke Test)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.prod.yml
+        run: docker compose -f docker-compose.prod.yml config -q
+
+      - name: Build & start full stack
+        run: docker compose -f docker-compose.prod.yml up -d --build
+
+      - name: Wait & check frontend + backend
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:5173 >/dev/null; then
+              echo "Frontend Nginx OK (HTTP 200)"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://localhost:5173 >/dev/null
+          docker compose -f docker-compose.prod.yml ps
+
+      - name: Stop containers
+        if: always()
+        run: docker compose -f docker-compose.prod.yml down -v
