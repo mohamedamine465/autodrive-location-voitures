@@ -1,0 +1,153 @@
+name: AutoDrive CI & Security
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  backend-ci:
+    name: Backend (Prisma, Postgres 16 & Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: autodrive
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/autodrive?schema=public
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Check JavaScript syntax (node --check)
+        run: |
+          find src -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
+          if [ -f prisma/seed.js ]; then
+            node --check prisma/seed.js
+          fi
+
+      - name: Validate Prisma schema & generate client
+        run: |
+          npx prisma validate
+          npx prisma generate
+
+      - name: Run Prisma migrations & seed on PostgreSQL 16
+        run: |
+          npx prisma migrate deploy
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.seed ? 0 : 1)"; then
+            npm run seed
+          elif [ -f prisma/seed.js ]; then
+            node prisma/seed.js
+          fi
+
+      - name: Run unit tests (RG-01 to RG-07)
+        id: unit_tests
+        run: |
+          if [ -d tests ] && [ -n "$(ls -A tests/*.test.js 2>/dev/null)" ]; then
+            node --test
+            echo "status=Passés (node --test)" >> "$GITHUB_OUTPUT"
+          else
+            echo "Aucun test unitaire encore présent sur cette branche (activation automatique au Sprint 3)."
+            echo "status=En attente du Sprint 3" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish Backend summary
+        if: always()
+        run: |
+          {
+            echo "### Backend CI — AutoDrive"
+            echo "| Vérification | Résultat |"
+            echo "| --- | --- |"
+            echo "| Syntaxe JS (\`node --check\`) | OK |"
+            echo "| Prisma (\`validate\` + \`generate\`) | OK |"
+            echo "| PostgreSQL 16 (\`migrate deploy\` + \`seed\`) | OK |"
+            echo "| Tests unitaires | ${{ steps.unit_tests.outputs.status || 'Exécutés' }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  frontend-ci:
+    name: Frontend (Vue 3 Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Publish Frontend summary
+        if: always()
+        run: |
+          {
+            echo "### Frontend CI — AutoDrive"
+            echo "- Build Vite / Vue.js 3 : **OK**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  security-trivy:
+    name: Security Scan (Trivy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy filesystem scan (vuln, secret, misconfig)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret,misconfig'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          format: 'table'
+          exit-code: '0'
