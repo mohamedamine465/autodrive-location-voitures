@@ -1,10 +1,13 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import HomeView from '@/views/HomeView.vue'
+import VehicleDetailView from '@/views/VehicleDetailView.vue'
 import LoginView from '@/views/LoginView.vue'
 import RegisterView from '@/views/RegisterView.vue'
 import ProfileView from '@/views/ProfileView.vue'
+import ClientReservationsView from '@/views/ClientReservationsView.vue'
 import AgentDashboardView from '@/views/AgentDashboardView.vue'
 import AdminDashboardView from '@/views/AdminDashboardView.vue'
+import AdminVehiclesView from '@/views/AdminVehiclesView.vue'
 import AdminUsersView from '@/views/AdminUsersView.vue'
 import NotFoundView from '@/views/NotFoundView.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -16,6 +19,11 @@ const router = createRouter({
       path: '/',
       name: 'home',
       component: HomeView,
+    },
+    {
+      path: '/vehicles/:id',
+      name: 'vehicle-detail',
+      component: VehicleDetailView,
     },
     {
       path: '/login',
@@ -36,6 +44,12 @@ const router = createRouter({
       meta: { requiresAuth: true, roles: ['CLIENT', 'AGENT', 'ADMIN'] },
     },
     {
+      path: '/reservations',
+      name: 'client-reservations',
+      component: ClientReservationsView,
+      meta: { requiresAuth: true, roles: ['CLIENT'] },
+    },
+    {
       path: '/agent',
       name: 'agent-dashboard',
       component: AgentDashboardView,
@@ -45,6 +59,12 @@ const router = createRouter({
       path: '/admin',
       name: 'admin-dashboard',
       component: AdminDashboardView,
+      meta: { requiresAuth: true, roles: ['ADMIN'] },
+    },
+    {
+      path: '/admin/vehicles',
+      name: 'admin-vehicles',
+      component: AdminVehiclesView,
       meta: { requiresAuth: true, roles: ['ADMIN'] },
     },
     {

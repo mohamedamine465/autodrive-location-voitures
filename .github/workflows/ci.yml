@@ -1,0 +1,235 @@
+name: AutoDrive CI & Security
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================================
+  # NIVEAU 1 — Validation statique, Build Frontend & Sécurité (en parallèle)
+  # ============================================================================
+  backend-validate:
+    name: "1. Backend — Syntaxe & Prisma"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/autodrive?schema=public
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check JavaScript syntax (node --check)
+        run: |
+          find src -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
+          if [ -f prisma/seed.js ]; then
+            node --check prisma/seed.js
+          fi
+          if [ -d tests ]; then
+            find tests -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
+          fi
+
+      - name: Validate Prisma schema
+        run: npx prisma validate
+
+  frontend-build:
+    name: "1. Frontend — Build Vue 3"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Publish Frontend summary
+        if: always()
+        run: |
+          {
+            echo "### Frontend CI — AutoDrive"
+            echo "- Build Vite / Vue.js 3 (\`npm run build\`) : **${{ job.status }}**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  security-scan:
+    name: "1. Sécurité — Trivy Scan"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy filesystem scan (vuln, secret, misconfig)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret,misconfig'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          format: 'table'
+          exit-code: '0'
+
+  # ============================================================================
+  # NIVEAU 2 — Tests unitaires & Intégration PostgreSQL 16 (après Niveau 1)
+  # ============================================================================
+  backend-unit-tests:
+    name: "2. Backend — Tests unitaires"
+    needs: [backend-validate]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/autodrive?schema=public
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Run unit tests (npm test)
+        run: npm test
+
+      - name: Publish Unit Tests summary
+        if: always()
+        run: |
+          {
+            echo "### Tests unitaires Backend — AutoDrive"
+            echo "- Suite \`npm test\` (\`node --test\`) : **${{ job.status }}**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  backend-db-check:
+    name: "2. Backend — Migrations & Seed (PG 16)"
+    needs: [backend-validate]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: autodrive
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/autodrive?schema=public
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Apply migrations & run idempotent seed
+        run: |
+          npx prisma migrate deploy
+          npm run seed
+
+      - name: Publish DB summary
+        if: always()
+        run: |
+          {
+            echo "### PostgreSQL 16 — AutoDrive"
+            echo "- \`prisma migrate deploy\` + \`npm run seed\` : **${{ job.status }}**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # NIVEAU 3 — Build Docker & Smoke Test Full-Stack (convergence finale)
+  # ============================================================================
+  docker-smoke-test:
+    name: "3. Docker — Build & Smoke Test"
+    needs: [backend-unit-tests, backend-db-check, frontend-build, security-scan]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.prod.yml
+        run: docker compose -f docker-compose.prod.yml config -q
+
+      - name: Build & start full stack
+        run: docker compose -f docker-compose.prod.yml up -d --build
+
+      - name: Wait & check backend health + frontend
+        run: |
+          for i in $(seq 1 25); do
+            if curl -fsS http://localhost:3000/api/v1/health >/dev/null && curl -fsS http://localhost:5173 >/dev/null; then
+              echo "Backend API (/api/v1/health) & Frontend Nginx OK (HTTP 200)"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://localhost:3000/api/v1/health
+          echo ""
+          curl -fsS http://localhost:5173 >/dev/null
+          docker compose -f docker-compose.prod.yml ps
+
+      - name: Stop containers
+        if: always()
+        run: docker compose -f docker-compose.prod.yml down -v

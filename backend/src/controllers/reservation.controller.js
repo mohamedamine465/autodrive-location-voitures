@@ -1,0 +1,637 @@
+const prisma = require('../lib/prisma');
+const { ApiError } = require('../utils/apiError');
+const { sanitizeUser } = require('../utils/sanitizeUser');
+const { serializeVehicle } = require('./vehicle.controller');
+const {
+  parseUtcDate,
+  formatDateOnly,
+  diffDaysUtc,
+  getTodayUtcString,
+} = require('../utils/dateUtils');
+
+const ACTIVE_RESERVATION_STATUSES = ['EN_ATTENTE', 'CONFIRMEE', 'EN_COURS'];
+const ALL_RESERVATION_STATUSES = [
+  'EN_ATTENTE',
+  'CONFIRMEE',
+  'REFUSEE',
+  'ANNULEE',
+  'EN_COURS',
+  'TERMINEE',
+];
+const BLOCKING_MAINTENANCE_STATUSES = ['PLANIFIEE', 'EN_COURS'];
+const MS_24_HOURS = 24 * 60 * 60 * 1000;
+
+function roundAmount(value) {
+  return Number(Number(value).toFixed(2));
+}
+
+function parseReservationId(rawId) {
+  const id = Number(rawId);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Identifiant de réservation invalide.',
+      [{ field: 'id', message: 'L’identifiant doit être un entier positif.' }]
+    );
+  }
+  return id;
+}
+
+function serializeReservation(reservation) {
+  if (!reservation) return null;
+
+  const serialized = {
+    ...reservation,
+    startDate: formatDateOnly(reservation.startDate),
+    endDate: formatDateOnly(reservation.endDate),
+    actualReturnDate: formatDateOnly(reservation.actualReturnDate),
+    dailyPriceSnapshot: Number(reservation.dailyPriceSnapshot),
+    optionsTotal: Number(reservation.optionsTotal),
+    basePrice: Number(reservation.basePrice),
+    penaltyAmount: Number(reservation.penaltyAmount),
+    totalPrice: Number(reservation.totalPrice),
+    amountPaid: Number(reservation.amountPaid),
+  };
+
+  if (reservation.vehicle) {
+    serialized.vehicle = serializeVehicle(reservation.vehicle);
+  }
+
+  if (reservation.user) {
+    serialized.user = sanitizeUser(reservation.user);
+  }
+
+  if (reservation.validatedBy) {
+    serialized.validatedBy = sanitizeUser(reservation.validatedBy);
+  }
+
+  if (reservation.checkedOutBy) {
+    serialized.checkedOutBy = sanitizeUser(reservation.checkedOutBy);
+  }
+
+  if (reservation.checkedInBy) {
+    serialized.checkedInBy = sanitizeUser(reservation.checkedInBy);
+  }
+
+  if (Array.isArray(reservation.options)) {
+    serialized.options = reservation.options.map((ro) => ({
+      id: ro.id,
+      optionId: ro.optionId,
+      name: ro.option?.name || undefined,
+      unitPriceSnapshot: Number(ro.unitPriceSnapshot),
+      pricingTypeSnapshot: ro.pricingTypeSnapshot,
+      subtotal: Number(ro.subtotal),
+    }));
+  }
+
+  return serialized;
+}
+
+function validateAndParseOptionIds(optionIds, details) {
+  if (optionIds === undefined || optionIds === null) {
+    return [];
+  }
+  if (!Array.isArray(optionIds)) {
+    details.push({
+      field: 'optionIds',
+      message: 'Le champ optionIds doit être un tableau d’identifiants.',
+    });
+    return [];
+  }
+
+  const parsed = [];
+  for (const rawId of optionIds) {
+    const id = Number(rawId);
+    if (!Number.isInteger(id) || id <= 0) {
+      details.push({
+        field: 'optionIds',
+        message: 'Chaque identifiant d’option doit être un entier positif.',
+      });
+      return [];
+    }
+    if (!parsed.includes(id)) {
+      parsed.push(id);
+    }
+  }
+  return parsed;
+}
+
+function computePricingBreakdown(dailyPriceNumber, daysCount, activeOptions) {
+  const baseVehiclePrice = roundAmount(dailyPriceNumber * daysCount);
+  const options = activeOptions.map((opt) => {
+    const unitPrice = Number(opt.price);
+    const subtotal =
+      opt.pricingType === 'PER_DAY'
+        ? roundAmount(unitPrice * daysCount)
+        : roundAmount(unitPrice);
+
+    return {
+      optionId: opt.id,
+      name: opt.name,
+      pricingType: opt.pricingType,
+      unitPrice,
+      subtotal,
+    };
+  });
+
+  const optionsTotal = roundAmount(
+    options.reduce((acc, item) => acc + item.subtotal, 0)
+  );
+  const totalPrice = roundAmount(baseVehiclePrice + optionsTotal);
+
+  return {
+    baseVehiclePrice,
+    options,
+    optionsTotal,
+    totalPrice,
+  };
+}
+
+async function generateNextReference(tx) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(20260419)`;
+  const year = new Date().getUTCFullYear();
+  const prefix = `RES-${year}-`;
+
+  const latest = await tx.reservation.findFirst({
+    where: {
+      reference: { startsWith: prefix },
+    },
+    orderBy: { reference: 'desc' },
+    select: { reference: true },
+  });
+
+  let nextNumber = 1;
+  if (latest?.reference) {
+    const suffix = Number(latest.reference.slice(prefix.length));
+    if (Number.isInteger(suffix) && suffix >= 1) {
+      nextNumber = suffix + 1;
+    }
+  }
+
+  return `${prefix}${String(nextNumber).padStart(4, '0')}`;
+}
+
+async function calculateQuote(req, res) {
+  const { vehicleId, startDate, endDate, optionIds } = req.body || {};
+  const details = [];
+
+  const parsedVehicleId = Number(vehicleId);
+  if (!Number.isInteger(parsedVehicleId) || parsedVehicleId <= 0) {
+    details.push({
+      field: 'vehicleId',
+      message: 'L’identifiant du véhicule est requis et doit être un entier positif.',
+    });
+  }
+
+  const parsedStart = parseUtcDate(startDate);
+  const parsedEnd = parseUtcDate(endDate);
+
+  if (!parsedStart) {
+    details.push({
+      field: 'startDate',
+      message: 'La date de début doit être au format YYYY-MM-DD valide.',
+    });
+  }
+
+  if (!parsedEnd) {
+    details.push({
+      field: 'endDate',
+      message: 'La date de fin doit être au format YYYY-MM-DD valide.',
+    });
+  }
+
+  let daysCount = 0;
+  if (parsedStart && parsedEnd) {
+    daysCount = diffDaysUtc(parsedStart, parsedEnd);
+    if (daysCount < 1) {
+      details.push({
+        field: 'endDate',
+        message: 'La date de fin doit être strictement supérieure à la date de début (minimum 1 jour).',
+      });
+    }
+  }
+
+  const uniqueOptionIds = validateAndParseOptionIds(optionIds, details);
+
+  if (details.length > 0) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Les paramètres de simulation du devis sont invalides.',
+      details
+    );
+  }
+
+  const vehicle = await prisma.vehicle.findUnique({
+    where: { id: parsedVehicleId },
+  });
+
+  if (!vehicle || vehicle.status === 'ARCHIVE') {
+    throw new ApiError(
+      404,
+      'VEHICLE_NOT_FOUND',
+      'Véhicule introuvable ou indisponible à la location.'
+    );
+  }
+
+  const activeOptions =
+    uniqueOptionIds.length > 0
+      ? await prisma.option.findMany({
+          where: {
+            id: { in: uniqueOptionIds },
+            isActive: true,
+          },
+          orderBy: { id: 'asc' },
+        })
+      : [];
+
+  const dailyPrice = Number(vehicle.dailyPrice);
+  const breakdown = computePricingBreakdown(dailyPrice, daysCount, activeOptions);
+
+  return res.status(200).json({
+    vehicleId: vehicle.id,
+    startDate: formatDateOnly(parsedStart),
+    endDate: formatDateOnly(parsedEnd),
+    daysCount,
+    dailyPrice,
+    baseVehiclePrice: breakdown.baseVehiclePrice,
+    options: breakdown.options,
+    optionsTotal: breakdown.optionsTotal,
+    totalPrice: breakdown.totalPrice,
+  });
+}
+
+async function createReservation(req, res) {
+  const { vehicleId, startDate, endDate, optionIds } = req.body || {};
+  const details = [];
+
+  const parsedVehicleId = Number(vehicleId);
+  if (!Number.isInteger(parsedVehicleId) || parsedVehicleId <= 0) {
+    details.push({
+      field: 'vehicleId',
+      message: 'L’identifiant du véhicule est requis et doit être un entier positif.',
+    });
+  }
+
+  const parsedStart = parseUtcDate(startDate);
+  const parsedEnd = parseUtcDate(endDate);
+  const todayStr = getTodayUtcString();
+
+  if (!parsedStart) {
+    details.push({
+      field: 'startDate',
+      message: 'La date de début doit être au format YYYY-MM-DD valide.',
+    });
+  } else if (formatDateOnly(parsedStart) < todayStr) {
+    details.push({
+      field: 'startDate',
+      message: 'La date de début ne peut pas être antérieure à la date d’aujourd’hui (RG-02).',
+    });
+  }
+
+  if (!parsedEnd) {
+    details.push({
+      field: 'endDate',
+      message: 'La date de fin doit être au format YYYY-MM-DD valide.',
+    });
+  }
+
+  let daysCount = 0;
+  if (parsedStart && parsedEnd) {
+    daysCount = diffDaysUtc(parsedStart, parsedEnd);
+    if (daysCount < 1) {
+      details.push({
+        field: 'endDate',
+        message: 'La date de fin doit être strictement supérieure à la date de début (RG-02).',
+      });
+    }
+  }
+
+  const uniqueOptionIds = validateAndParseOptionIds(optionIds, details);
+
+  if (details.length > 0) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Les données de la réservation sont invalides.',
+      details
+    );
+  }
+
+  const createdReservation = await prisma.$transaction(async (tx) => {
+    const lockedRows = await tx.$queryRaw`SELECT id FROM vehicles WHERE id = ${parsedVehicleId} FOR UPDATE`;
+    if (!Array.isArray(lockedRows) || lockedRows.length === 0) {
+      throw new ApiError(
+        404,
+        'VEHICLE_NOT_FOUND',
+        'Véhicule introuvable.'
+      );
+    }
+
+    const vehicle = await tx.vehicle.findUnique({
+      where: { id: parsedVehicleId },
+    });
+
+    if (!vehicle || vehicle.status === 'ARCHIVE') {
+      throw new ApiError(
+        404,
+        'VEHICLE_NOT_FOUND',
+        'Véhicule introuvable ou archivé.'
+      );
+    }
+
+    const conflictingReservation = await tx.reservation.findFirst({
+      where: {
+        vehicleId: parsedVehicleId,
+        status: { in: ACTIVE_RESERVATION_STATUSES },
+        startDate: { lte: parsedEnd },
+        endDate: { gte: parsedStart },
+      },
+      select: { id: true, reference: true },
+    });
+
+    if (conflictingReservation) {
+      throw new ApiError(
+        409,
+        'OVERBOOKING_CONFLICT',
+        'Ce véhicule est déjà réservé sur les dates choisies.'
+      );
+    }
+
+    const conflictingMaintenance = await tx.maintenance.findFirst({
+      where: {
+        vehicleId: parsedVehicleId,
+        status: { in: BLOCKING_MAINTENANCE_STATUSES },
+        startDate: { not: null, lte: parsedEnd },
+        endDate: { not: null, gte: parsedStart },
+      },
+      select: { id: true },
+    });
+
+    if (conflictingMaintenance) {
+      throw new ApiError(
+        409,
+        'OVERBOOKING_CONFLICT',
+        'Ce véhicule est planifié en maintenance sur les dates choisies.'
+      );
+    }
+
+    let activeOptions = [];
+    if (uniqueOptionIds.length > 0) {
+      activeOptions = await tx.option.findMany({
+        where: {
+          id: { in: uniqueOptionIds },
+          isActive: true,
+        },
+        orderBy: { id: 'asc' },
+      });
+
+      if (activeOptions.length !== uniqueOptionIds.length) {
+        throw new ApiError(
+          400,
+          'VALIDATION_ERROR',
+          'Une ou plusieurs options sélectionnées sont introuvables ou inactives.',
+          [{ field: 'optionIds', message: 'Option invalide ou inactive.' }]
+        );
+      }
+    }
+
+    const dailyPriceSnapshot = Number(vehicle.dailyPrice);
+    const breakdown = computePricingBreakdown(dailyPriceSnapshot, daysCount, activeOptions);
+    const reference = await generateNextReference(tx);
+
+    return tx.reservation.create({
+      data: {
+        reference,
+        userId: req.user.id,
+        vehicleId: vehicle.id,
+        startDate: parsedStart,
+        endDate: parsedEnd,
+        status: 'EN_ATTENTE',
+        dailyPriceSnapshot,
+        daysCount,
+        optionsTotal: breakdown.optionsTotal,
+        basePrice: breakdown.totalPrice,
+        lateDays: 0,
+        penaltyAmount: 0,
+        totalPrice: breakdown.totalPrice,
+        paymentStatus: 'NON_PAYE',
+        amountPaid: 0,
+        options:
+          breakdown.options.length > 0
+            ? {
+                create: breakdown.options.map((opt) => ({
+                  optionId: opt.optionId,
+                  unitPriceSnapshot: opt.unitPrice,
+                  pricingTypeSnapshot: opt.pricingType,
+                  subtotal: opt.subtotal,
+                })),
+              }
+            : undefined,
+      },
+      include: {
+        vehicle: true,
+        options: {
+          include: { option: true },
+        },
+      },
+    });
+  });
+
+  return res.status(201).json(serializeReservation(createdReservation));
+}
+
+async function listReservations(req, res) {
+  const { status, search } = req.query;
+  const details = [];
+  const andConditions = [];
+
+  if (req.user.role === 'CLIENT') {
+    andConditions.push({ userId: req.user.id });
+  }
+
+  if (status !== undefined && status !== '') {
+    if (!ALL_RESERVATION_STATUSES.includes(status)) {
+      details.push({
+        field: 'status',
+        message: `Statut invalide. Valeurs acceptées : ${ALL_RESERVATION_STATUSES.join(', ')}.`,
+      });
+    } else {
+      andConditions.push({ status });
+    }
+  }
+
+  if (typeof search === 'string' && search.trim()) {
+    const q = search.trim();
+    const orSearch = [
+      { reference: { contains: q, mode: 'insensitive' } },
+      { vehicle: { brand: { contains: q, mode: 'insensitive' } } },
+      { vehicle: { model: { contains: q, mode: 'insensitive' } } },
+      { vehicle: { plateNumber: { contains: q, mode: 'insensitive' } } },
+    ];
+
+    if (req.user.role !== 'CLIENT') {
+      orSearch.push(
+        { user: { firstName: { contains: q, mode: 'insensitive' } } },
+        { user: { lastName: { contains: q, mode: 'insensitive' } } },
+        { user: { email: { contains: q, mode: 'insensitive' } } }
+      );
+    }
+
+    andConditions.push({ OR: orSearch });
+  }
+
+  if (details.length > 0) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Les filtres de réservation sont invalides.',
+      details
+    );
+  }
+
+  const where = andConditions.length > 0 ? { AND: andConditions } : {};
+
+  const reservations = await prisma.reservation.findMany({
+    where,
+    include: {
+      vehicle: true,
+      user: req.user.role !== 'CLIENT',
+      options: {
+        include: { option: true },
+      },
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+
+  return res.status(200).json({
+    data: reservations.map(serializeReservation),
+  });
+}
+
+async function getReservationById(req, res) {
+  const reservationId = parseReservationId(req.params.id);
+
+  const reservation = await prisma.reservation.findUnique({
+    where: { id: reservationId },
+    include: {
+      vehicle: true,
+      user: true,
+      validatedBy: true,
+      checkedOutBy: true,
+      checkedInBy: true,
+      options: {
+        include: { option: true },
+      },
+    },
+  });
+
+  if (!reservation) {
+    throw new ApiError(
+      404,
+      'RESERVATION_NOT_FOUND',
+      'Réservation introuvable.'
+    );
+  }
+
+  if (req.user.role === 'CLIENT' && reservation.userId !== req.user.id) {
+    throw new ApiError(
+      403,
+      'FORBIDDEN',
+      'Accès interdit : cette réservation appartient à un autre client.'
+    );
+  }
+
+  return res.status(200).json(serializeReservation(reservation));
+}
+
+async function cancelReservation(req, res) {
+  const reservationId = parseReservationId(req.params.id);
+  const { cancellationReason } = req.body || {};
+
+  if (
+    cancellationReason !== undefined &&
+    cancellationReason !== null &&
+    typeof cancellationReason !== 'string'
+  ) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Le motif d’annulation doit être une chaîne de caractères.',
+      [{ field: 'cancellationReason', message: 'Motif d’annulation invalide.' }]
+    );
+  }
+
+  const reservation = await prisma.reservation.findUnique({
+    where: { id: reservationId },
+  });
+
+  if (!reservation) {
+    throw new ApiError(
+      404,
+      'RESERVATION_NOT_FOUND',
+      'Réservation introuvable.'
+    );
+  }
+
+  if (req.user.role === 'CLIENT' && reservation.userId !== req.user.id) {
+    throw new ApiError(
+      403,
+      'FORBIDDEN',
+      'Accès interdit : vous ne pouvez pas annuler la réservation d’un autre client.'
+    );
+  }
+
+  if (reservation.status !== 'EN_ATTENTE' && reservation.status !== 'CONFIRMEE') {
+    throw new ApiError(
+      422,
+      'INVALID_TRANSITION',
+      `Impossible d’annuler une réservation ayant le statut ${reservation.status} (RG-06).`
+    );
+  }
+
+  if (reservation.status === 'CONFIRMEE' && req.user.role === 'CLIENT') {
+    const msUntilStart = reservation.startDate.getTime() - Date.now();
+    if (msUntilStart < MS_24_HOURS) {
+      throw new ApiError(
+        422,
+        'CANCELLATION_WINDOW_EXPIRED',
+        'Une réservation confirmée ne peut plus être annulée à moins de 24 heures du départ (RG-04). Veuillez contacter l’agence.'
+      );
+    }
+  }
+
+  const updated = await prisma.reservation.update({
+    where: { id: reservationId },
+    data: {
+      status: 'ANNULEE',
+      cancelledAt: new Date(),
+      cancellationReason:
+        typeof cancellationReason === 'string' && cancellationReason.trim()
+          ? cancellationReason.trim()
+          : null,
+    },
+    include: {
+      vehicle: true,
+      user: true,
+      options: {
+        include: { option: true },
+      },
+    },
+  });
+
+  return res.status(200).json(serializeReservation(updated));
+}
+
+module.exports = {
+  roundAmount,
+  serializeReservation,
+  validateAndParseOptionIds,
+  computePricingBreakdown,
+  calculateQuote,
+  createReservation,
+  listReservations,
+  getReservationById,
+  cancelReservation,
+};
