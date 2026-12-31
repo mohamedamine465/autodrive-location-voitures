@@ -82,6 +82,20 @@ enum MaintenanceStatus {
   ANNULEE
 }
 
+enum CommandEngine {
+  GEMINI
+  LOCAL_FALLBACK
+}
+
+enum CommandStatus {
+  EXECUTED             // Lecture exécutée ou écriture confirmée
+  PENDING_CONFIRMATION // Écriture en attente de validation humaine
+  NEEDS_CLARIFICATION  // Entité ambiguë ou paramètre manquant
+  CANCELLED            // Annulée par l'utilisateur
+  REJECTED             // Refusée (RBAC ou règle métier RG-01..RG-07)
+  FAILED               // Erreur technique ou expirée
+}
+
 // ==========================================
 // MODELS
 // ==========================================
@@ -105,6 +119,7 @@ model User {
   checkedOutReservations Reservation[] @relation("CheckedOutReservations")
   checkedInReservations  Reservation[] @relation("CheckedInReservations")
   reportedMaintenances   Maintenance[] @relation("ReportedMaintenances")
+  commandLogs            CommandLog[]
 
   @@index([role, isActive])
   @@map("users")
@@ -254,4 +269,30 @@ model Maintenance {
   @@index([vehicleId, status, startDate, endDate])
   @@index([status, startDate])
   @@map("maintenances")
+}
+
+model CommandLog {
+  id             Int           @id @default(autoincrement())
+  userId         Int?          @map("user_id")
+  userRole       String        @map("user_role") // VISITOR | CLIENT | AGENT | ADMIN
+  promptText     String        @map("prompt_text") @db.Text
+  engine         CommandEngine
+  intent         String?
+  toolName       String?       @map("tool_name")
+  extractedArgs  Json?         @map("extracted_args")
+  pendingPayload Json?         @map("pending_payload")
+  resultSummary  String?       @map("result_summary") @db.Text
+  status         CommandStatus @default(EXECUTED)
+  errorCode      String?       @map("error_code")
+  latencyMs      Int?          @map("latency_ms")
+  expiresAt      DateTime?     @map("expires_at")
+  confirmedAt    DateTime?     @map("confirmed_at")
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([toolName])
+  @@map("command_logs")
 }
