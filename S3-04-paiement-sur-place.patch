@@ -1,0 +1,411 @@
+diff --git a/backend/src/controllers/reservation.controller.js b/backend/src/controllers/reservation.controller.js
+index a91ff7c..e1122e1 100644
+--- a/backend/src/controllers/reservation.controller.js
++++ b/backend/src/controllers/reservation.controller.js
+@@ -986,6 +986,112 @@ async function checkInReservation(req, res) {
+   return res.status(200).json(serializeReservation(updatedReservation));
+ }
+ 
++async function updateReservationPayment(req, res) {
++  const reservationId = parseReservationId(req.params.id);
++  const { paymentStatus, amountPaid } = req.body || {};
++
++  if (!ALL_PAYMENT_STATUSES.includes(paymentStatus)) {
++    throw new ApiError(
++      400,
++      'VALIDATION_ERROR',
++      `Le statut de paiement doit être l’une des valeurs : ${ALL_PAYMENT_STATUSES.join(', ')}.`,
++      [{ field: 'paymentStatus', message: 'Statut de paiement invalide.' }]
++    );
++  }
++
++  const parsedAmount = Number(amountPaid);
++  if (
++    amountPaid === undefined ||
++    amountPaid === null ||
++    amountPaid === '' ||
++    Number.isNaN(parsedAmount)
++  ) {
++    throw new ApiError(
++      400,
++      'INVALID_PAYMENT_AMOUNT',
++      'Le montant encaissé est requis et doit être un nombre valide.'
++    );
++  }
++
++  const reservation = await prisma.reservation.findUnique({
++    where: { id: reservationId },
++  });
++
++  if (!reservation) {
++    throw new ApiError(
++      404,
++      'RESERVATION_NOT_FOUND',
++      'Réservation introuvable.'
++    );
++  }
++
++  if (reservation.status === 'REFUSEE' || reservation.status === 'ANNULEE') {
++    throw new ApiError(
++      422,
++      'INVALID_TRANSITION',
++      `Impossible d’enregistrer un paiement sur une réservation ${reservation.status}.`
++    );
++  }
++
++  const totalPrice = roundAmount(reservation.totalPrice);
++  const roundedAmount = roundAmount(parsedAmount);
++
++  if (roundedAmount < 0 || roundedAmount > totalPrice) {
++    throw new ApiError(
++      400,
++      'INVALID_PAYMENT_AMOUNT',
++      `Le montant encaissé doit être compris entre 0 et ${totalPrice} MAD.`
++    );
++  }
++
++  if (paymentStatus === 'NON_PAYE' && roundedAmount !== 0) {
++    throw new ApiError(
++      400,
++      'INVALID_PAYMENT_AMOUNT',
++      'Pour le statut NON_PAYE, le montant encaissé doit être égal à 0 MAD.'
++    );
++  }
++
++  if (paymentStatus === 'PAYE' && roundedAmount !== totalPrice) {
++    throw new ApiError(
++      400,
++      'INVALID_PAYMENT_AMOUNT',
++      `Pour le statut PAYE, le montant encaissé doit être égal au total (${totalPrice} MAD).`
++    );
++  }
++
++  if (
++    paymentStatus === 'PARTIELLEMENT_PAYE' &&
++    (roundedAmount <= 0 || roundedAmount >= totalPrice)
++  ) {
++    throw new ApiError(
++      400,
++      'INVALID_PAYMENT_AMOUNT',
++      'Un paiement partiel doit être strictement supérieur à 0 MAD et inférieur au total.'
++    );
++  }
++
++  const updated = await prisma.reservation.update({
++    where: { id: reservationId },
++    data: {
++      paymentStatus,
++      amountPaid: roundedAmount,
++    },
++    include: {
++      vehicle: true,
++      user: true,
++      validatedBy: true,
++      checkedOutBy: true,
++      checkedInBy: true,
++      options: {
++        include: { option: true },
++      },
++    },
++  });
++
++  return res.status(200).json(serializeReservation(updated));
++}
++
+ module.exports = {
+   roundAmount,
+   serializeReservation,
+@@ -999,4 +1105,5 @@ module.exports = {
+   validateReservation,
+   checkOutReservation,
+   checkInReservation,
++  updateReservationPayment,
+ };
+diff --git a/backend/src/routes/reservation.routes.js b/backend/src/routes/reservation.routes.js
+index 4ceac8b..53172a7 100644
+--- a/backend/src/routes/reservation.routes.js
++++ b/backend/src/routes/reservation.routes.js
+@@ -27,5 +27,11 @@ router.patch(
+   authorize('AGENT', 'ADMIN'),
+   reservationController.checkInReservation
+ );
++router.patch(
++  '/:id/payment',
++  authenticate,
++  authorize('AGENT', 'ADMIN'),
++  reservationController.updateReservationPayment
++);
+ 
+ module.exports = router;
+diff --git a/frontend/src/views/AgentDashboardView.vue b/frontend/src/views/AgentDashboardView.vue
+index 53da7c8..9c9dcb1 100644
+--- a/frontend/src/views/AgentDashboardView.vue
++++ b/frontend/src/views/AgentDashboardView.vue
+@@ -41,6 +41,15 @@ const checkinForm = reactive({
+ const checkingIn = ref(false)
+ const checkinError = ref('')
+ 
++// Modale de suivi de paiement sur place (S3-04)
++const paymentTarget = ref(null)
++const paymentForm = reactive({
++  paymentStatus: 'NON_PAYE',
++  amountPaid: 0,
++})
++const savingPayment = ref(false)
++const paymentError = ref('')
++
+ const todayStr = computed(() => new Date().toISOString().slice(0, 10))
+ 
+ // Aperçu dynamique RG-05 des pénalités de retard au check-in
+@@ -72,6 +81,13 @@ const checkinPreview = computed(() => {
+   }
+ })
+ 
++const paymentRemaining = computed(() => {
++  if (!paymentTarget.value) return 0
++  const total = Number(paymentTarget.value.totalPrice || 0)
++  const paid = Number(paymentForm.amountPaid || 0)
++  return Math.max(0, Number((total - paid).toFixed(2)))
++})
++
+ const statusLabels = {
+   EN_ATTENTE: 'En attente',
+   CONFIRMEE: 'Confirmée',
+@@ -104,6 +120,14 @@ function isOverdue(res) {
+   return res.status === 'EN_COURS' && res.endDate < todayStr.value
+ }
+ 
++function canEditPayment(res) {
++  return res.status !== 'REFUSEE' && res.status !== 'ANNULEE'
++}
++
++function remainingAmount(res) {
++  return Math.max(0, Number((Number(res.totalPrice || 0) - Number(res.amountPaid || 0)).toFixed(2)))
++}
++
+ function formatNumber(val) {
+   return new Intl.NumberFormat('fr-MA').format(Number(val || 0))
+ }
+@@ -302,6 +326,59 @@ async function submitCheckin() {
+   }
+ }
+ 
++// Paiement sur place (S3-04)
++function openPaymentModal(res) {
++  paymentTarget.value = res
++  paymentForm.paymentStatus = res.paymentStatus
++  paymentForm.amountPaid = Number(res.amountPaid || 0)
++  paymentError.value = ''
++}
++
++function closePaymentModal() {
++  paymentTarget.value = null
++  paymentError.value = ''
++}
++
++function handlePaymentStatusChange() {
++  if (!paymentTarget.value) return
++  if (paymentForm.paymentStatus === 'NON_PAYE') {
++    paymentForm.amountPaid = 0
++  } else if (paymentForm.paymentStatus === 'PAYE') {
++    paymentForm.amountPaid = Number(paymentTarget.value.totalPrice)
++  }
++}
++
++async function submitPayment() {
++  if (!paymentTarget.value) return
++  paymentError.value = ''
++
++  const target = paymentTarget.value
++  const total = Number(target.totalPrice)
++  const amount = Number(paymentForm.amountPaid)
++
++  if (Number.isNaN(amount) || amount < 0 || amount > total) {
++    paymentError.value = `Le montant encaissé doit être compris entre 0 et ${formatNumber(total)} MAD.`
++    return
++  }
++
++  savingPayment.value = true
++  try {
++    const { data } = await api.patch(`/reservations/${target.id}/payment`, {
++      paymentStatus: paymentForm.paymentStatus,
++      amountPaid: amount,
++    })
++    replaceReservationInList(data)
++    actionSuccess.value = `Paiement mis à jour pour ${target.reference} (${paymentLabels[data.paymentStatus]} — ${formatNumber(data.amountPaid)} MAD).`
++    closePaymentModal()
++  } catch (err) {
++    paymentError.value =
++      err.response?.data?.error?.message ||
++      'Erreur lors de la mise à jour du paiement.'
++  } finally {
++    savingPayment.value = false
++  }
++}
++
+ onMounted(() => {
+   fetchReservations()
+ })
+@@ -316,7 +393,7 @@ onMounted(() => {
+           Espace Agent — Suivi des locations
+         </h1>
+         <p class="page-subtitle" style="margin-bottom: 0">
+-          Validez les demandes, enregistrez les départs (check-out) et les retours (check-in) avec calcul automatique des pénalités.
++          Validez les demandes, enregistrez les départs/retours et suivez les règlements sur place en MAD.
+         </p>
+       </div>
+     </div>
+@@ -432,7 +509,10 @@ onMounted(() => {
+           <div class="res-price-summary">
+             <div class="res-total">{{ formatNumber(res.totalPrice) }} MAD</div>
+             <div class="res-paid-sub">
+-              Encaissé : {{ formatNumber(res.amountPaid) }} MAD
++              Encaissé : <strong>{{ formatNumber(res.amountPaid) }} MAD</strong>
++              <template v-if="canEditPayment(res)">
++                • Reste : <strong>{{ formatNumber(remainingAmount(res)) }} MAD</strong>
++              </template>
+             </div>
+           </div>
+         </div>
+@@ -502,14 +582,7 @@ onMounted(() => {
+         </div>
+ 
+         <!-- Barre d'actions Agent -->
+-        <div
+-          v-if="
+-            res.status === 'EN_ATTENTE' ||
+-            res.status === 'CONFIRMEE' ||
+-            res.status === 'EN_COURS'
+-          "
+-          class="res-actions-bar"
+-        >
++        <div v-if="canEditPayment(res)" class="res-actions-bar">
+           <template v-if="res.status === 'EN_ATTENTE'">
+             <button
+               type="button"
+@@ -548,6 +621,14 @@ onMounted(() => {
+               Retour (Check-in)
+             </button>
+           </template>
++
++          <button
++            type="button"
++            class="btn btn-outline btn-sm"
++            @click="openPaymentModal(res)"
++          >
++            Paiement
++          </button>
+         </div>
+       </article>
+     </div>
+@@ -792,6 +873,92 @@ onMounted(() => {
+         </form>
+       </div>
+     </div>
++
++    <!-- Modale Paiement sur place (S3-04) -->
++    <div
++      v-if="paymentTarget"
++      class="modal-backdrop"
++      role="dialog"
++      aria-modal="true"
++      @click.self="closePaymentModal"
++    >
++      <div class="modal-card card">
++        <div class="modal-header">
++          <h2 class="modal-title">
++            Suivi du paiement — {{ paymentTarget.reference }}
++          </h2>
++          <button type="button" class="alert-close" @click="closePaymentModal">&times;</button>
++        </div>
++
++        <p class="modal-desc">
++          Enregistrez le règlement sur place en agence pour le dossier de
++          <strong>{{ paymentTarget.user?.firstName }} {{ paymentTarget.user?.lastName }}</strong>.
++        </p>
++
++        <div v-if="paymentError" class="alert alert-error" role="alert">
++          <strong>{{ paymentError }}</strong>
++        </div>
++
++        <form class="form-grid" @submit.prevent="submitPayment" novalidate>
++          <div class="payment-summary-box">
++            <div class="preview-row">
++              <span>Montant total à régler</span>
++              <strong>{{ formatNumber(paymentTarget.totalPrice) }} MAD</strong>
++            </div>
++            <div class="preview-row">
++              <span>Reste à payer</span>
++              <strong style="color: var(--primary)">{{ formatNumber(paymentRemaining) }} MAD</strong>
++            </div>
++          </div>
++
++          <div class="form-group">
++            <label class="form-label" for="pay-status">Statut du paiement *</label>
++            <select
++              id="pay-status"
++              v-model="paymentForm.paymentStatus"
++              class="form-select"
++              @change="handlePaymentStatusChange"
++            >
++              <option value="NON_PAYE">Non payé</option>
++              <option value="PARTIELLEMENT_PAYE">Partiellement payé (acompte)</option>
++              <option value="PAYE">Payé intégralement</option>
++            </select>
++          </div>
++
++          <div class="form-group">
++            <label class="form-label" for="pay-amount">Montant encaissé (MAD) *</label>
++            <input
++              id="pay-amount"
++              v-model.number="paymentForm.amountPaid"
++              type="number"
++              min="0"
++              :max="paymentTarget.totalPrice"
++              step="0.01"
++              class="form-input"
++              :readonly="paymentForm.paymentStatus !== 'PARTIELLEMENT_PAYE'"
++              required
++            />
++            <span class="form-hint">
++              Compris entre 0 et {{ formatNumber(paymentTarget.totalPrice) }} MAD.
++            </span>
++          </div>
++
++          <div class="modal-actions">
++            <button
++              type="button"
++              class="btn btn-outline"
++              :disabled="savingPayment"
++              @click="closePaymentModal"
++            >
++              Annuler
++            </button>
++            <button type="submit" class="btn btn-primary" :disabled="savingPayment">
++              {{ savingPayment ? 'Enregistrement...' : 'Enregistrer le paiement' }}
++            </button>
++          </div>
++        </form>
++      </div>
++    </div>
+   </div>
+ </template>
+ 
+@@ -979,6 +1146,17 @@ onMounted(() => {
+   color: #92400e;
+ }
+ 
++.payment-summary-box {
++  padding: 0.85rem 1rem;
++  border-radius: 8px;
++  background: #f8fafc;
++  border: 1px solid var(--border);
++  font-size: 0.88rem;
++  display: flex;
++  flex-direction: column;
++  gap: 0.35rem;
++}
++
+ .preview-row {
+   display: flex;
+   justify-content: space-between;
