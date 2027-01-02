@@ -2,6 +2,7 @@
 import { onMounted } from 'vue'
 import { RouterView } from 'vue-router'
 import Navbar from '@/components/Navbar.vue'
+import AssistantDrawer from '@/components/assistant/AssistantDrawer.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const authStore = useAuthStore()
@@ -61,5 +62,7 @@ onMounted(() => {
         <span>Devise : MAD • Paiement sur place en agence</span>
       </div>
     </footer>
+
+    <AssistantDrawer />
   </div>
 </template>
