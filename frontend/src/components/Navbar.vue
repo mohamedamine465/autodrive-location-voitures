@@ -2,9 +2,11 @@
 import { computed } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { useAssistantStore } from '@/stores/assistant'
 
 const router = useRouter()
 const authStore = useAuthStore()
+const assistantStore = useAssistantStore()
 
 const roleLabel = computed(() => {
   const labels = {
@@ -43,6 +45,14 @@ async function handleLogout() {
 
       <nav class="nav-links" aria-label="Navigation principale">
         <RouterLink to="/" class="nav-link">Accueil</RouterLink>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          title="Ouvrir l’assistant (Ctrl+K)"
+          @click="assistantStore.toggle()"
+        >
+          Assistant
+        </button>
 
         <template v-if="!authStore.isAuthenticated">
           <RouterLink to="/login" class="nav-link">Connexion</RouterLink>
